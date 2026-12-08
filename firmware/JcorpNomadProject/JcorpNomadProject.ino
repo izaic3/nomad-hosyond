@@ -3,6 +3,7 @@
 //
 // Port for the Hosyond ES3C28P, with hardware wiring in NomadBoard.h.
 #include "NomadBoard.h"
+#include "NomadBootButton.h"
 #include <Arduino.h>
 #include <WiFi.h>
 #include <esp_netif.h>
@@ -471,7 +472,6 @@ static void lvglDrainQueue() {
   }
 }
 
-static volatile bool bootButtonPressed = false;
 // set once StreamingTask (the LVGL pump) is running, loop() only pumps as a fallback
 static volatile bool g_lvglPumpTaskUp = false;
 // /flash-mode sets this, loop() does the actual switch (LVGL + restart must
@@ -2804,7 +2804,7 @@ void RGB_SetColor(uint8_t r, uint8_t g, uint8_t b) {
     solidG = g;
     solidB = b;
     currentLEDMode = 2; 
-    ledSet(g, r, b);
+    ledSet(r, g, b);
 }
 extern lv_obj_t *ui_wifi;
 extern lv_obj_t *ui_SDcard;
@@ -9013,35 +9013,34 @@ void loop() {
       Serial.println("[BOOT] Post-USB reindex finished, stored request cleared");
     }
     {
-      // BOOT is polled, not an interrupt: attaching one installs the GPIO ISR service through
-      // the ipc task, whose 1 KB stack has 88 bytes to spare ("Stack canary watchpoint
-      // triggered (ipc1)" at start-up).
-      // held low for 40 ms is a press (a knock or a static click on the pin is shorter), and
-      // wait for release before restarting so GPIO0 is high when the board reboots
-      static uint32_t lowSince = 0;
-      // with no card, USB mode has nothing to offer: the button waits for the card
-      if (!g_cardLost && digitalRead(BOOT_BUTTON_PIN) == LOW) {
-        if (!lowSince) lowSince = millis() | 1;
-        const uint32_t held = millis() - lowSince;
-        // WiFi Mode: a 3 s hold is "hotspot now" (a tap still means USB mode, on release)
-        if (!bootButtonPressed && g_staMode && held >= 3000) {
-          bootButtonPressed = true;
-          nomadHotspotThisPowerCycle("the button was held", "Starting hotspot", nullptr);
-        }
+      // Wait for a debounced release before asking for a restart. GPIO0 must
+      // be high then, and a button held on entry should not trigger a new action.
+      static NomadBootButton button;
+      const uint32_t now = millis();
+      const bool down = digitalRead(BOOT_BUTTON_PIN) == LOW;
+      if (g_cardLost) {
+        button.reset(down, now);
       } else {
-        if (!g_cardLost && lowSince && !bootButtonPressed && millis() - lowSince >= 40) nomadRequestPower(NOMAD_PWR_USB, 0);
-        lowSince = 0;
-        bootButtonPressed = false;
+        const auto action = button.update(down, now);
+        if (action == NomadBootButton::Action::Hold && g_staMode) {
+          nomadHotspotThisPowerCycle("the button was held", "Starting hotspot", nullptr);
+        } else if (action != NomadBootButton::Action::None) {
+          nomadRequestPower(NOMAD_PWR_USB, 0);
+        }
       }
     }
-    // WiFi Mode with the home network gone 3 minutes (router off, password changed): the hotspot,
-    // so phones can still reach Nomad. The core keeps retrying meanwhile, a quick drop never gets here.
-    if (g_staMode) {
+    // If the home network is gone for three minutes in WiFi Mode, return to the hotspot.
+    {
+      static bool waitingForWifi = false;
       static uint32_t lostSince = 0;
-      if (WiFi.status() == WL_CONNECTED) lostSince = 0;
-      else if (!lostSince) lostSince = millis() | 1;
-      else if (millis() - lostSince > 180000UL && g_powerAction == NOMAD_PWR_NONE) {
-        lostSince = 0;
+      const uint32_t now = millis();
+      if (!g_staMode || WiFi.status() == WL_CONNECTED) {
+        waitingForWifi = false;
+      } else if (!waitingForWifi) {
+        lostSince = now;
+        waitingForWifi = true;
+      } else if (now - lostSince >= 180000UL && g_powerAction == NOMAD_PWR_NONE) {
+        waitingForWifi = false;
         nomadHotspotThisPowerCycle("the home network was gone for 3 minutes", "WiFi lost", "Starting hotspot");
       }
     }
@@ -9125,6 +9124,6 @@ void RGB_SetMode(uint8_t mode) {
         // Turn off LED immediately
         ledSet(0, 0, 0);
     } else if (mode == 2) {
-        ledSet(solidG, solidR, solidB);
+        ledSet(solidR, solidG, solidB);
     }
 }

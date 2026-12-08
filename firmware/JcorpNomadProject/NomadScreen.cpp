@@ -32,14 +32,15 @@ bool backlightReady = false;
 // The full band lives in PSRAM. The fallback lets boot/status screens function
 // even if the expected PSRAM is missing or unavailable.
 constexpr size_t kBandPixels = SCREEN_W * 16;
-lv_color_t fallbackPixels[SCREEN_W];
+alignas(4) lv_color_t fallbackPixels[SCREEN_W];
 
 void command(uint8_t cmd, const uint8_t *data = nullptr, size_t size = 0) {
   digitalWrite(kLcdDc, LOW);
-  spi.transfer(cmd);
+  spi.write(cmd);
   if (size) {
     digitalWrite(kLcdDc, HIGH);
-    spi.writeBytes(data, size);
+    // The core's bulk writer reads complete words even for short transfers.
+    for (size_t i = 0; i < size; ++i) spi.write(data[i]);
   }
 }
 
@@ -63,7 +64,10 @@ void initPanel() {
   pinMode(kLcdBacklight, OUTPUT);
   digitalWrite(kLcdBacklight, LOW);
   backlightReady = ledcAttach(kLcdBacklight, kBacklightHz, kBacklightBits);
-  spi.begin(kLcdClock, -1, kLcdMosi);
+  if (!spi.begin(kLcdClock, -1, kLcdMosi)) {
+    Serial.println("[LCD] Could not initialize SPI");
+    return;
+  }
 
   writeCommand(kSoftwareReset);
   delay(150);
@@ -106,6 +110,10 @@ void initPanel() {
 }
 
 void flush(lv_disp_drv_t *driver, const lv_area_t *area, lv_color_t *pixels) {
+  if (!panelReady) {
+    lv_disp_flush_ready(driver);
+    return;
+  }
   const size_t pixelCount = size_t(area->x2 - area->x1 + 1) * size_t(area->y2 - area->y1 + 1);
   spi.beginTransaction(SPISettings(kSpiHz, MSBFIRST, SPI_MODE0));
   digitalWrite(kLcdCs, LOW);
@@ -113,8 +121,12 @@ void flush(lv_disp_drv_t *driver, const lv_area_t *area, lv_color_t *pixels) {
   address(kPageAddress, area->y1, area->y2);
   command(kMemoryWrite);
   digitalWrite(kLcdDc, HIGH);
-  // The Arduino SPI helper sends each native little-endian LVGL pixel MSB first.
-  spi.writePixels(pixels, pixelCount * sizeof(lv_color_t));
+  // Send complete words with the bulk helper. A final single pixel is sent
+  // separately so the core never reads a word past the end of the LVGL buffer.
+  static_assert(sizeof(lv_color_t) == 2, "The display expects RGB565");
+  const size_t pairedPixels = pixelCount & ~size_t(1);
+  if (pairedPixels) spi.writePixels(pixels, pairedPixels * sizeof(lv_color_t));
+  if (pairedPixels != pixelCount) spi.write16(pixels[pairedPixels].full);
   digitalWrite(kLcdCs, HIGH);
   spi.endTransaction();
   g_lcdFlushes = g_lcdFlushes + 1;
@@ -155,7 +167,7 @@ void screenFlip(bool upsideDown) {
 }
 
 void screenBacklight(uint8_t percent) {
-  if (percent > 100) return;
+  if (!panelReady || percent > 100) return;
   if (backlightReady) {
     ledcWrite(kLcdBacklight, uint32_t(percent) * kBacklightMax / 100);
   } else {

@@ -6,6 +6,8 @@
 #include <esp_heap_caps.h>
 #include "soc/rtc_cntl_reg.h"
 #include "NomadBoard.h"
+#include "NomadBootButton.h"
+#include <atomic>
 
 // TinyUSB soft connect/disconnect (compiled into the prebuilt core lib).
 // Used to re-enumerate once the disk is actually ready, see usb_setup().
@@ -17,9 +19,9 @@ extern "C" {
 // USB Mass Storage Class (MSC) object
 USBMSC msc;
 
-// true once the host writes a sector this session. on exit it tells us the card
-// changed and needs a rescan (read-only browsing doesnt)
-static volatile bool s_usbWroteData = false;
+// The write callback runs on TinyUSB's task. Read-only sessions do not mark the card.
+static bool s_reindexStored = false;
+static bool s_usbStarted = false;
 
 // Callbacks.
 // The host moves data in chunks of CFG_TUD_MSC_BUFSIZE (4 KB = 8 sectors, fixed in the core's
@@ -41,14 +43,21 @@ static uint32_t s_nextLba = UINT32_MAX;           // where a sequential read wou
 static uint32_t s_numSectors = 0;
 // The computer ejected the drive (SCSI START STOP UNIT with LoEj): back to Media once the
 // reply has gone. Windows' "Eject", macOS's Eject and Linux's eject all send it.
-static volatile uint32_t s_ejectAt = 0;
+static std::atomic<bool> s_ejectRequested{false};
+
+static bool validTransfer(uint32_t lba, uint32_t offset, uint32_t bytes, uint32_t sectorBytes) {
+  return offset == 0 && sectorBytes && bytes && (bytes % sectorBytes) == 0 &&
+         lba < s_numSectors && bytes / sectorBytes <= s_numSectors - lba;
+}
 
 static int32_t onWrite(uint32_t lba, uint32_t offset, uint8_t *buffer, uint32_t bufsize) {
-  uint32_t secSize = NomadSD.sectorSize();
-  if (!secSize || offset != 0 || (bufsize % secSize) != 0) {
-    return -1;  // disk error / partial-sector op we don't support
+  const uint32_t secSize = NomadSD.sectorSize();
+  if (!validTransfer(lba, offset, bufsize, secSize)) return -1;
+
+  if (!s_reindexStored) {
+    s_reindexStored = set_needs_reindex_flag();
+    if (!s_reindexStored) return -1;
   }
-  s_usbWroteData = true;
   s_raCount = 0;
   s_nextLba = UINT32_MAX;
   if (!NomadSD.writeRAWMulti(buffer, lba, bufsize / secSize)) {
@@ -58,10 +67,8 @@ static int32_t onWrite(uint32_t lba, uint32_t offset, uint8_t *buffer, uint32_t 
 }
 
 static int32_t onRead(uint32_t lba, uint32_t offset, void *buffer, uint32_t bufsize) {
-  uint32_t secSize = NomadSD.sectorSize();
-  if (!secSize || offset != 0 || (bufsize % secSize) != 0) {
-    return -1;
-  }
+  const uint32_t secSize = NomadSD.sectorSize();
+  if (!validTransfer(lba, offset, bufsize, secSize)) return -1;
   const uint32_t ns = bufsize / secSize;
   const bool sequential = lba == s_nextLba;
   s_nextLba = lba + ns;
@@ -70,8 +77,8 @@ static int32_t onRead(uint32_t lba, uint32_t offset, void *buffer, uint32_t bufs
     return bufsize;
   }
   if (sequential && s_ra && secSize == 512 && lba < s_numSectors) {
-    uint32_t n = READ_AHEAD_SECTORS;
-    if (s_numSectors && lba + n > s_numSectors) n = s_numSectors - lba;
+    const uint32_t available = s_numSectors - lba;
+    const uint32_t n = available < READ_AHEAD_SECTORS ? available : READ_AHEAD_SECTORS;
     if (n >= ns && NomadSD.readRAWMulti(s_ra, lba, n)) {
       s_raLba = lba;
       s_raCount = n;
@@ -89,7 +96,10 @@ static int32_t onRead(uint32_t lba, uint32_t offset, void *buffer, uint32_t bufs
 static bool onStartStop(uint8_t power_condition, bool start, bool load_eject) {
   log_i("Start/Stop power: %u\tstart: %d\teject: %d",
         power_condition, start, load_eject);
-  if (load_eject && !start && !s_ejectAt) s_ejectAt = millis() | 1;
+  if (load_eject && !start) {
+    msc.mediaPresent(false);
+    s_ejectRequested.store(true);
+  }
   return true;
 }
 
@@ -99,13 +109,12 @@ static bool onStartStop(uint8_t power_condition, bool start, bool load_eject) {
 // flash or log over USB after USB mode. This hands the pins back the way the core does before
 // download mode (usb_switch_to_cdc_jtag, esp32-hal-tinyusb.c) and restarts.
 static void usbExitToMedia() {
-  if (s_usbWroteData) {
-    set_needs_reindex_flag();
-  }
   set_boot_mode(MEDIA_MODE);
-  tud_disconnect();
-  delay(20);
-  CLEAR_PERI_REG_MASK(RTC_CNTL_USB_CONF_REG, (RTC_CNTL_SW_HW_USB_PHY_SEL | RTC_CNTL_SW_USB_PHY_SEL | RTC_CNTL_USB_PAD_ENABLE));
+  if (s_usbStarted) {
+    tud_disconnect();
+    delay(20);
+    CLEAR_PERI_REG_MASK(RTC_CNTL_USB_CONF_REG, (RTC_CNTL_SW_HW_USB_PHY_SEL | RTC_CNTL_SW_USB_PHY_SEL | RTC_CNTL_USB_PAD_ENABLE));
+  }
   esp_restart();
 }
 
@@ -137,8 +146,12 @@ bool usb_setup() {
   msc.onRead(onRead);
   msc.onWrite(onWrite);
   msc.onStartStop(onStartStop);
-  if (!msc.begin(NomadSD.numSectors(), NomadSD.sectorSize()) || !USB.begin()) {
+  s_usbStarted = msc.begin(s_numSectors, NomadSD.sectorSize()) && USB.begin();
+  if (!s_usbStarted) {
     Serial.println("ERROR: USB Mass Storage initialization failed!");
+    msc.end();
+    heap_caps_free(s_ra);
+    s_ra = nullptr;
     NomadSD.end();
     return false;
   }
@@ -158,23 +171,20 @@ bool usb_setup() {
 void usb_loop() {
   delay(25);  // feed WDT; button poll needs no more than this
 
-  // Store "the computer changed the card" as soon as it happens. Pulling the stick out of
-  // the computer is a power cut: neither the eject event nor the button below gets to run.
-  static bool flagStored = false;
-  if (s_usbWroteData && !flagStored) {
-    set_needs_reindex_flag();
-    flagStored = true;
+  static NomadBootButton button;
+  static bool ejectPending = false;
+  static uint32_t ejectAt = 0;
+  const uint32_t now = millis();
+  if (s_ejectRequested.exchange(false) && !ejectPending) {
+    ejectAt = now;
+    ejectPending = true;
+  }
+  if (ejectPending) {
+    if (now - ejectAt >= 500) usbExitToMedia();
+    return;
   }
 
-  // ejected: give the reply ~0.5 s to leave, then back to Media
-  if (s_ejectAt && millis() - s_ejectAt > 500) usbExitToMedia();
-  // Only a complete press after the entry press has been released requests exit.
-  static bool buttonReady = false;
-  static bool buttonHeld = false;
-  if (digitalRead(NomadBoard::kActionButton) == HIGH) {
-    if (buttonHeld) usbExitToMedia();
-    buttonReady = true;
-  } else if (buttonReady) {
-    buttonHeld = true;
+  if (button.update(digitalRead(NomadBoard::kActionButton) == LOW, now) != NomadBootButton::Action::None) {
+    usbExitToMedia();
   }
 }

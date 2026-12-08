@@ -17,7 +17,7 @@ The ILI9341V initialization values and pin assignments are documented in the [ES
 
 ## Install
 
-1. Download `Hosyond-Media-ES3C28P.bin` from the repository release or build it below.
+1. Use a compiled Hosyond ES3C28P image or build `Hosyond-Media-ES3C28P.bin` below.
 2. Connect with a USB data cable. Hold **BOOT**, tap **RESET**, and release **BOOT**. Note the serial port that appears.
 3. Install esptool and write the merged image. Replace `PORT` with your serial port such as `COM5` or `/dev/ttyACM0`.
 
@@ -29,7 +29,7 @@ The ILI9341V initialization values and pin assignments are documented in the [ES
 4. Copy the **contents** of the matching `SD_Card_Template/` to the root of an exFAT or FAT32 microSD card. Include hidden files, especially `.system-ui.json`. Add media to the corresponding folders.
 5. Insert the card and restart the board. Join **Hosyond Media** with password **password**, then open [192.168.4.1](http://192.168.4.1). Open Admin to scan your media library and change the default password. Enable any additional pages you want in the Admin settings.
 
-While the firmware is running, tap and release **BOOT** to enter USB card-reader mode. Eject the drive from your computer before unplugging. If the host does not switch the board back to media mode after ejecting, tap **BOOT** again. In Wi-Fi Mode, hold **BOOT** for three seconds to return to the hotspot.
+While the firmware is running, tap and release **BOOT** to enter USB card-reader mode. Eject the drive from your computer before unplugging. If the host does not switch the board back to media mode after ejecting, tap **BOOT** again. In Wi-Fi Mode, hold **BOOT** for three seconds, then release it to return to the hotspot.
 
 Install port firmware updates over USB. Use the interface files packaged with the same firmware version. The upstream Waveshare images target different display and card wiring.
 
