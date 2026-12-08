@@ -877,7 +877,7 @@ jobs:
           rkyWMtnrYMji7+ZOAwGsAsqheoD5ATETeDIT/oFgL8Elk6sPweFtJnCw4AWZBRWliHenZExczLXy
           /wB+m6iJ4d8BAA==
           PORT_PATCH
-          xargs -r -d '\n' git rm -q -- <<'REMOVED_PATHS'
+          xargs -r -d '\n' git rm -q -f -- <<'REMOVED_PATHS'
           NomadCoverMK4v2.png
           NomadCoverMk5.jpg
           NomadMk4Explode.png
